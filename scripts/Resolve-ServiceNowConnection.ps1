@@ -178,6 +178,9 @@ function Resolve-ServiceNowConnection {
     $resolvedInstance = $env:SN_INSTANCE
   }
 
+  if ($normalizedProfile -eq 'PDI_2' -and (!$userName -or !$password)) {
+    throw 'PDI_2 requires its own credentials. Generic fallback is not permitted.'
+  }
   if ([string]::IsNullOrWhiteSpace($userName) -and $dotEnv.ContainsKey('SN_USER')) {
     $userName = $dotEnv['SN_USER']
   }

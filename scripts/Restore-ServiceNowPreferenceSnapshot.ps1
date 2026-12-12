@@ -52,30 +52,42 @@ function Invoke-Table {
 function Get-Preference {
   param([string]$Name)
   $query = "user=$($snapshot.user_sys_id)^name=$Name"
-  $response = Invoke-Table -Table 'sys_user_preference' -Query $query -Fields 'sys_id,name,value,user' -Limit 1
+  $response = Invoke-Table -Table 'sys_user_preference' -Query $query -Fields 'sys_id,name,value,user' -Limit 2
+  if (@($response.result).Count -gt 1) { throw "Ambiguous preference $Name." }
   if ($response.result -and $response.result.Count -gt 0) { return $response.result[0] }
   return $null
 }
 
-$restored = @()
-foreach ($pref in $snapshot.preferences) {
-  $current = Get-Preference -Name $pref.name
-  if ($pref.existed) {
-    if (-not $current) {
-      $body = @{ user = $snapshot.user_sys_id; name = $pref.name; value = $pref.value } | ConvertTo-Json
-      $created = Invoke-Table -Method POST -Table 'sys_user_preference' -Fields 'sys_id,name,value,user' -DisplayValue all -BodyJson $body
-      $restored += @{ name = $pref.name; action = 'created'; sys_id = $created.result.sys_id.value }
-    } else {
-      $body = @{ value = $pref.value } | ConvertTo-Json
-      Invoke-Table -Method PATCH -Table 'sys_user_preference' -SysId $current.sys_id -Fields 'sys_id,name,value,user' -DisplayValue all -BodyJson $body | Out-Null
-      $restored += @{ name = $pref.name; action = 'patched'; sys_id = $current.sys_id }
-    }
-  } elseif ($current) {
-    Invoke-Table -Method DELETE -Table 'sys_user_preference' -SysId $current.sys_id | Out-Null
-    $restored += @{ name = $pref.name; action = 'deleted'; sys_id = $current.sys_id }
-  } else {
-    $restored += @{ name = $pref.name; action = 'unchanged_missing'; sys_id = $null }
-  }
+$journal = "$SnapshotPath.applied.jsonl"
+if ($snapshot.schema -ne 2 -or !(Test-Path -LiteralPath $journal)) {
+  throw 'No verified preference journal. Compare the original values manually before restoring.'
 }
-
-@{ restored = $restored } | ConvertTo-Json -Depth 6
+$applied = @(Get-Content -LiteralPath $journal | ForEach-Object { $_ | ConvertFrom-Json })
+$restored = foreach ($pref in $snapshot.preferences) {
+  $current = Get-Preference -Name $pref.name
+  $written = @($applied | Where-Object name -eq $pref.name)
+  if ((!$pref.existed -and !$current) -or ($pref.existed -and $current.sys_id -eq $pref.sys_id -and $current.value -ceq $pref.value)) {
+    @{name=$pref.name; action='unchanged'}
+    continue
+  }
+  if ($written.Count -ne 1 -or !$current -or $current.sys_id -ne $written[0].sys_id -or $current.value -cne $written[0].value) {
+    @{name=$pref.name; action='conflict'}
+    continue
+  }
+  if ($pref.existed) {
+    $body = @{value=$pref.value} | ConvertTo-Json
+    Invoke-Table -Method PATCH -Table sys_user_preference -SysId $current.sys_id -BodyJson $body | Out-Null
+    $action = 'patched'
+  } else {
+    Invoke-Table -Method DELETE -Table sys_user_preference -SysId $current.sys_id | Out-Null
+    $action = 'deleted'
+  }
+  $proof = Get-Preference -Name $pref.name
+  if (($pref.existed -and (!$proof -or $proof.value -cne $pref.value -or $proof.sys_id -ne $pref.sys_id)) -or (!$pref.existed -and $proof)) {
+    throw "Restore verification failed for $($pref.name)."
+  }
+  @{name=$pref.name; action=$action}
+}
+$ok = !@($restored | Where-Object action -eq conflict).Count
+@{ ok=$ok; restored=@($restored) } | ConvertTo-Json -Depth 6
+if (!$ok) { exit 2 }

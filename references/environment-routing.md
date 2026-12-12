@@ -6,7 +6,7 @@ Helpers load credentials from the nearest workspace `.env`. Prefer an explicit p
 
 The resolver walks parent directories to find the nearest `.env`, then falls back to the private credential file if none exists. Instance values must be HTTPS origins, such as `https://example.service-now.com`, without paths, query strings, fragments, or embedded credentials. Preserve this shared resolver when adding helpers.
 
-- `pdi`: Simen's PDI at `https://dev396302.service-now.com`; default for demonstrations and safe reproduction.
+- `pdi`: Simen's PDI resolved from the approved profile; default for demonstrations and safe reproduction.
 - `pdi_2` (user-facing `PDI_2`, case-insensitive): Simen's second PDI. Resolve `SN_PDI_2_INSTANCE` and its own `SN_PDI_2_USERNAME` / `SN_PDI_2_PASSWORD` from the `.env` beside `SKILL.md`. Pass `-Profile pdi_2 -EnvPath '<skill-root>/.env'` on every live helper, including when working from another folder. Do not replace the original `pdi` default, reuse its private credential fallback, or substitute another profile if this target is unavailable.
 - Named-profile credentials accept `_USER` / `_PASS` and `_USERNAME` / `_PASSWORD`. Within one source and profile, the shorter keys take precedence; profile-specific file values, including the longer aliases, precede process variables and generic credentials.
 - For `pdi`, a workspace `.env` may provide `SN_PDI_INSTANCE` without duplicating credentials. When `SN_PDI_USER` or `SN_PDI_PASS` is absent there, the resolver may use the canonical private fallback at `%USERPROFILE%\.codex\servicenow-pdi.env`; workspace profile-specific values still take precedence.

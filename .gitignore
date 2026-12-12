@@ -41,3 +41,18 @@ node_modules/
 /exports/
 /snapshots/
 /tmp_story_*_attachments/
+
+# Private task evidence, local configuration and generated reports
+/work/
+/private/
+/evidence/
+/reports/
+.env.*
+*.env
+*.snapshot.json
+*.manifest.json
+*.checkpoint.json
+__pycache__/
+*.applied.jsonl
+*.checkpoint.jsonl
+*.manifest.json.lock

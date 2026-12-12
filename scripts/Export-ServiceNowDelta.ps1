@@ -7,6 +7,7 @@ param(
 
   [string[]]$Tables,
   [string]$OutputPath,
+  [ValidateRange(1,1000)][int]$MaxPages = 50,
   [string]$CachePath,
   [int]$CacheTtlMinutes = 5,
   [switch]$Refresh,
@@ -61,7 +62,7 @@ foreach ($table in $Tables) {
     -Table $table `
     -Query "sys_scope=$($scopeInfo.sys_id)^sys_updated_on>=$Since^ORDERBYDESCsys_updated_on" `
     -Fields $fields `
-    -Limit 1000 `
+    -AllPages -MaxPages $MaxPages -Limit 1000 `
     -DisplayValue all `
     -ExcludeReferenceLink `
     -Profile $Profile `

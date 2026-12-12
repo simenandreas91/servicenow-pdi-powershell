@@ -4,6 +4,7 @@ param(
 
   [string[]]$Tables,
   [switch]$IncludeScriptBodies,
+  [ValidateRange(1,1000)][int]$MaxPages = 50,
   [string]$CachePath,
   [int]$CacheTtlMinutes = 30,
   [switch]$Refresh,
@@ -61,6 +62,7 @@ $scriptFields = @{
 }
 
 $inventory = [ordered]@{
+  complete = $true
   generated_at = (Get-Date).ToString('o')
   scope = $scopeInfo
   tables = [ordered]@{}
@@ -76,7 +78,7 @@ foreach ($table in $Tables) {
     -Table $table `
     -Query "sys_scope=$($scopeInfo.sys_id)^ORDERBYname" `
     -Fields $fields `
-    -Limit 500 `
+    -AllPages -MaxPages $MaxPages -Limit 500 `
     -DisplayValue all `
     -ExcludeReferenceLink `
     -Profile $Profile `
@@ -85,7 +87,7 @@ foreach ($table in $Tables) {
     -CachePath $CachePath `
     -CacheTtlMinutes $CacheTtlMinutes `
     -Refresh:$Refresh `
-    -NoCache:$NoCache
+    -NoCache:($NoCache -or $IncludeScriptBodies)
 
   $rows = @($response.result | ForEach-Object { Convert-ServiceNowToolkitRow -Row $_ })
   $inventory.tables[$table] = [ordered]@{

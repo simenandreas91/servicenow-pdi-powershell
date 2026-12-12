@@ -17,6 +17,15 @@ description: Develop, diagnose, validate, and deliver ServiceNow changes in Sime
 
 ## Execution
 
+Choose the lightest path that proves the result. Modes never change authorization.
+
+| Mode | Use when | Evidence |
+| --- | --- | --- |
+| Quick | Known record or narrow question | Direct read, minimal fields, relevant uncertainty |
+| Standard | Localized configuration or script | Before/after, capture, happy path and adjacent case |
+| Complex | Shared logic, multi-scope, integration or UI journey | Impact analysis, acceptance matrix, regression and recovery evidence |
+| High impact | Any safety-checklist trigger | Exact authorization, preflight, explicit bounds, rollback and stop conditions |
+
 1. Read only matching references below. For long files, locate relevant headings with `rg -n '^#{1,3} '` and read that section plus applicable prerequisites.
 2. Run `Get-ServiceNowPdiHealth.ps1` for substantial live work, resumed/uncertain context, or unexpected API failure; skip routine preflight for a known-record read.
 3. Inspect the relevant fields, ownership, dependencies, and before-values. Reproduce the issue when diagnosing. Prefer existing OOTB configuration, then additive configuration/Flow, reusable Script Include, supported extension/clone, and finally custom table/API/UI.
@@ -25,6 +34,11 @@ description: Develop, diagnose, validate, and deliver ServiceNow changes in Sime
 6. Account for test data and async side effects; restore preferences. Report verified changes, delivery vehicle, test evidence, rollback, and any untested layer with its manual check. Distinguish facts from hypotheses in diagnosis.
 
 ## Tools
+
+- **CLI** — `scripts/sn.ps1 help` lists commands. Use `./scripts/sn.ps1 inspect -Syntax` to see options. Individual helpers remain callable.
+- **Investigation** — use `impact` on the local index, `diagnose` for bounded live correlation, and `quality` for offline script review. Check completeness, stale indicators and principal.
+- **Validation** — use `validate` for record, access, flow context, ATF and Instance Scan evidence. Plan fixture ownership and cleanup first. Adapt `assets/templates/` to existing conventions.
+- **Resumption** — for substantial stories keep criteria, evidence references and unresolved work in a private `story` manifest. Recheck state before resuming. Follow customer monitoring and logging rules separately.
 
 - **Exact reads/CRUD:** `Invoke-ServiceNowTable.ps1`; narrow fields/query/limit, exclude reference-link noise.
 - **Server semantics or API-blocked metadata:** `Invoke-ServiceNowXploreScript.ps1`; Background Script only as fallback. Both execute as admin: bound queries, use self-contained probes, emit compact JSON, and never turn a read probe into a mutation.
@@ -50,7 +64,7 @@ For update-set work:
 - Keep the PROD story number and direct record link in the DEV update set's description; use an established story-reference field as well when available and verified. Do not assume a PROD story sys_id resolves in DEV. Verify the reference before capturing development changes. Story creation remains subject to the production-write authority rules above; a missing story must be resolved before development proceeds.
 - Resolve scope, then use `Set-ServiceNowUpdateSetContext.ps1` with a new recovery snapshot. Resume by `-UpdateSetSysId`; `-Name` creates a set.
 - Use one cohesive in-progress set per scope. No Default, casual scope mixing, `clean/final` duplicates, reopening completed sets, or moving `sys_update_xml` to disguise a context mistake. Correct context and recapture.
-- Check each slice with `Confirm-ServiceNowUpdateCapture.ps1` or `Get-ServiceNowUpdateSetSummary.ps1`. Force capture with `Save-ServiceNowCustomerUpdate.ps1` only after diagnosing missed natural capture for a legitimate application file.
+- Check each slice by expected names and scope with `Confirm-ServiceNowUpdateCapture.ps1`. Use `Get-ServiceNowUpdateSetSummary.ps1 -NoCache` for full inventory. Force capture with `Save-ServiceNowCustomerUpdate.ps1` only after diagnosing missed natural capture for a legitimate application file.
 - `Remove-ServiceNowArtifactWithDeleteCapture.ps1` requires an explicitly approved deletion of a proven customer artifact. Backout does not reverse runtime data.
 - Complete/export/promote only when requested or covered by the standing Vår Energi story-delivery workflow. That workflow includes DEV completion and TEST promotion; configuration deployment to PROD and XML downloads require a separate request. Read `references/update-set-promotion.md` before promotion; resolve preview conflicts and retest on the target.
 - For a requested batch completion and XML download, follow `references/update-set-batch-export.md` directly. It covers the native hierarchy exporter, UI-session authentication, and package verification; the single-set export helper does not export children.
@@ -63,6 +77,8 @@ Paths below are under `references/`. Choose by task; do not bulk-load adjacent h
 | --- | --- |
 | Connection, commands, research | `environment-routing.md`; `toolkit.md`; `examples.md`; `official-docs.md`; `snprotips.md` only for secondary heuristics |
 | Scripts/widgets/APIs; multi-artifact patterns; new app | `development.md`; `golden-paths.md`; `custom-scoped-apps.md` respectively |
+| Testing, fixtures, persona, ATF, Instance Scan; performance | `testing.md`; `performance.md` |
+| Incremental discovery, change impact and diagnostics | `discovery-diagnostics.md` |
 | Story delivery; promotion | `story-delivery.md`; `update-set-promotion.md` |
 | Synced files or `.vscode/sn-agent-port.json`; `now.config.json` or SDK work | `sn-scriptsync.md`; `servicenow-sdk.md` respectively |
 | ACL/visibility/cross-scope/Restricted Caller Access; high-impact gates | `debugging.md`; `safety-checklists.md` |
@@ -87,8 +103,8 @@ Paths below are under `references/`. Choose by task; do not bulk-load adjacent h
 
 ## Local conventions
 
-For Vår Energi, `implement this story "<number>"` or approval to implement a story includes the standard delivery: implement/test in DEV, complete all related update sets, retrieve/preview/commit them in TEST, validate TEST, post a short work note with one or two screenshots on the source PROD story, set it to Ready for testing, and assign it to its creator. Follow `references/story-delivery.md` without a routine approval pause. A review/plan request remains read-only; explicit DEV-only or other narrower instructions override this default. Configuration deployment to PROD and other high-impact actions require separate authorization. For other environments, implementation defaults to DEV validation and a ready-to-paste work note unless the user requests delivery.
+For Vår Energi, an implementation request or approval for a specific story invokes `references/story-delivery.md` through DEV, TEST and the authorized PROD story handoff without a routine approval pause. Explicit narrower scope wins. Other customers default to DEV validation and a prepared note. Review and planning remain read-only.
 
-After ordinary work, edit this skill only for an evidence-backed, reusable lesson that changes future decisions; consolidate rather than append history. Exclude secrets, customer data, transient IDs, and one-off outcomes. Validate changed skill/helpers. Skill maintenance does not authorize instance writes, publishing, commits, pushes, or installation.
+After ordinary work, edit this skill only for an evidence-backed, reusable lesson that changes future decisions; consolidate rather than append history. Exclude secrets, customer data, transient IDs, and one-off outcomes. Run `pwsh -NoProfile -File tests/Run.ps1 -Benchmark` after helper changes. Keep work products, snapshots and evidence in a private folder outside the repository. Skill maintenance does not authorize instance writes, publishing, commits, pushes, or installation.
 
-When explicitly asked to publish this skill, inspect status/diff, stage intended files, commit tersely, and push `main` to `https://github.com/simenandreas91/servicenow-pdi-powershell.git`; create a PR only if requested.
+When explicitly asked to publish this skill, inspect status/diff, stage intended source files explicitly, verify the staged tree excludes private data, commit tersely, and push `main` to `https://github.com/simenandreas91/servicenow-pdi-powershell.git`; create a PR only if requested.

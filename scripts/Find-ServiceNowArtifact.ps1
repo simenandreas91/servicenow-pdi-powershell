@@ -1,10 +1,11 @@
 param(
   [Parameter(Mandatory = $true)]
-  [string]$Text,
+  [ValidatePattern('^[^\^\r\n]+$')][string]$Text,
 
   [string]$Scope,
   [string[]]$Tables,
   [switch]$SearchBodies,
+  [ValidateRange(1,1000)][int]$MaxPages = 50,
   [string]$CachePath,
   [int]$CacheTtlMinutes = 15,
   [switch]$Refresh,
@@ -67,24 +68,24 @@ $bodyFields = @{
 $matches = [System.Collections.Generic.List[object]]::new()
 
 foreach ($table in $Tables) {
-  if (-not $searchConfig.ContainsKey($table)) { continue }
+  if (-not $searchConfig.ContainsKey($table)) { throw "Unsupported search table $table." }
   $config = $searchConfig[$table]
   $query = [string]::Format($config.query, $Text)
   if ($scopeInfo) {
-    $parts = $query -split '\^OR'
-    $query = (($parts | ForEach-Object { "sys_scope=$($scopeInfo.sys_id)^$_" }) -join '^OR')
+    $query = "sys_scope=$($scopeInfo.sys_id)^$query"
   }
 
   $fields = $config.fields
   if ($SearchBodies -and $bodyFields.ContainsKey($table)) {
     $fields += ',' + ($bodyFields[$table] -join ',')
+    foreach ($bodyField in $bodyFields[$table]) { $query += "^OR$($bodyField)LIKE$Text" }
   }
 
   $response = Invoke-ServiceNowToolkitTable `
     -Table $table `
     -Query $query `
     -Fields $fields `
-    -Limit 100 `
+    -AllPages -MaxPages $MaxPages -Limit 100 `
     -DisplayValue all `
     -ExcludeReferenceLink `
     -Profile $Profile `
@@ -93,7 +94,7 @@ foreach ($table in $Tables) {
     -CachePath $CachePath `
     -CacheTtlMinutes $CacheTtlMinutes `
     -Refresh:$Refresh `
-    -NoCache:$NoCache
+    -NoCache:($NoCache -or $SearchBodies)
 
   foreach ($row in @($response.result)) {
     $flat = Convert-ServiceNowToolkitRow -Row $row
@@ -116,6 +117,7 @@ foreach ($table in $Tables) {
 }
 
 [ordered]@{
+  complete = $true
   searched_at = (Get-Date).ToString('o')
   text = $Text
   scope = $scopeInfo

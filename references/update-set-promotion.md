@@ -11,6 +11,28 @@ Use this runbook to promote a completed update set from DEV to TEST or from TEST
 - Do not force a preview or commit. Resolve every preview problem first. Do not delete and re-retrieve an existing remote set merely to retry without approval.
 - Never reconstruct part of the package directly in the target before committing the retrieved set. Local target edits can create `local update newer than remote` conflicts and an ambiguous source of truth.
 
+## Resumable single-set helper
+
+Use `Invoke-ServiceNowDelivery.ps1` for a standalone non-production set after checking instance health, schema, permissions and CI/CD capability. Use the existing runbook for batches, production, resolved/skipped conflicts or release-specific differences. Keep private receipts outside the repository. No command authorizes a transition.
+
+```powershell
+$tool = './scripts/Invoke-ServiceNowDelivery.ps1'
+$sourceArgs = @{Profile=$devProfile; EnvPath=$privateEnv; UpdateSetSysId=$setId; Names=$expectedNames; ExpectedApplication=$scopeId}
+$audit = & $tool @sourceArgs -Action Readiness | ConvertFrom-Json
+# Inspect the package, verify the source story, dependencies, deletes, tests and recovery plan.
+$complete = @{ReviewedHash=$audit.reviewed_hash; SourceTestsPassed=$true; CheckpointPath=$completionReceipt}
+& $tool @sourceArgs @complete -Action Complete -Transition Complete -Apply
+$promotion = $sourceArgs + @{TargetProfile=$testProfile; UpdateSourceSysId=$verifiedSourceId}
+$plan = & $tool @promotion -Action Compare | ConvertFrom-Json
+# Confirm the target, live Update Source type and reviewed digest before using the receipt.
+$apply = @{ReviewedHash=$plan.reviewed_hash; SourceTestsPassed=$true; CheckpointPath=$promotionReceipt; ExpectedSourceType=$verifiedType}
+& $tool @promotion @apply -Action Promote -Transition Retrieve -Apply
+```
+
+Inspect `Compare` after each transition. Request `Preview` only if still loaded, then `Commit` only on a clean preview after checking `Problems`. Repeat the same promotion command with the appropriate `-Transition`. Supply `-ReviewedDeletes` only for explicitly authorized and verified DELETEs. The helper verifies the exact name inventory and hashes raw payloads, type, target, scope and action. A changed origin, principal or package invalidates review. A payload difference needs manual reconciliation even when it looks cosmetic.
+
+Each invocation performs at most one mutation and records intent before transport. On timeout or interruption, keep the same receipt. Re-read source and remote state, inspect recorded progress and reconcile side effects before a retry. A prior attempt cannot silently replay. Unknown worker states, incomplete evidence, or a problem row require review. After commit, use `-Action Verify -LocalSetSysId <confirmed-id>` with the promotion arguments. Inspect target records and run behavior checks separately. The helper checks package and logs only.
+
 ## 1. Audit And Complete The Source
 
 1. Resolve the local `sys_update_set` by exact `sys_id` and confirm name, application, scope, state, parent/base relationship, description, and source story.

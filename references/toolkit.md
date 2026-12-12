@@ -11,6 +11,37 @@ Get-Command $script -Syntax
 
 Most live-instance helpers accept `-Profile`, `-EnvPath`, and `-Instance`. Read `environment-routing.md` before selecting them. Discovery helpers commonly accept `-CachePath`, `-CacheTtlMinutes`, `-Refresh`, and `-NoCache`. Cache exploratory reads; use `-NoCache` after writes.
 
+## CLI and private state
+
+Run from PowerShell 7 at the skill root. Pass typed parameters inside `-Options` and keep `-Apply` at the top level. `-Compact` returns single-line JSON with status, elapsed milliseconds and data. `returned` means a payload was received. Inspect its evidence, state and completeness. A terminating error stops execution.
+
+```powershell
+$sn = './scripts/sn.ps1'
+& $sn help
+& $sn delivery -Syntax
+$route = @{Profile='pdi_2'; EnvPath=(Resolve-Path './.env').Path}
+& $sn inspect @route -Options @{Table='incident'; IncludeChoices=$true}
+& $sn find @route -Options @{Text='priority'; Tables=@('sys_script','sys_script_include')}
+& $sn impact -Options @{Table='incident'; Field='assignment_group'; IndexPath=$privateIndex}
+& $sn diagnose @route -Options @{Mode='automation'; Key='incident'}
+& $sn quality -Options @{Path='./assets/templates'}
+```
+
+Use a separate private index directory per principal, instance and scope. Discovery, capture, summary, scope inventory, shape, delta and index collections use `Invoke-ServiceNowToolkitTable -AllPages`. Most collection helpers allow 50 pages per table. Budget expiry, malformed links and duplicate IDs stop the read. Completeness describes the visible query only. Search bodies and ACL summaries bypass cache. `Confirm-ServiceNowUpdateCapture.ps1` takes expected names or application. Inspect `status`, `missing_names` and `duplicate_names`. A named subset check leaves unrelated captures for the full package audit.
+
+`Manage-ServiceNowStory.ps1` keeps a private local record separate from time reporting. `Read` resolves one live story. `Start` creates a file once under local application data. `Record` appends sanitized evidence and `Status` rebuilds the matrix. Use the same source profile for the file and identify the actual environment on each event. Never copy secrets, raw records or screenshots into a manifest.
+
+```powershell
+$story = @{Number=$storyNumber; Profile=$sourceProfile}
+& $sn story -Options ($story + @{Action='Start'; Criteria=@('Requester can submit','Unauthorized access denied')})
+& $sn story -Options ($story + @{Action='Record'; Step='DevTest'; Environment='dev'; Criterion='Requester can submit'; Evidence=$testReference; Status='Passed'})
+& $sn story -Options ($story + @{Action='Status'})
+```
+
+Also record scope, sets, artifacts, dependencies, preview/commit, target tests, rollback, handoff and cleanup where applicable. The manifest is a work record, never authorization or independent proof. `delivery` uses separate receipts per source completion and target promotion. See `update-set-promotion.md`.
+
+Run `pwsh -NoProfile -File tests/Run.ps1 -Benchmark` with Node.js available. It checks routing, syntax, mocked transport, cache requests, safety invariants, discovery, delivery recovery, private story state, fixtures and JavaScript patterns. Timings use synthetic data.
+
 ## Capability Map
 
 ### Connection and exact execution
@@ -87,4 +118,4 @@ Sources: [PowerShell HTTP behavior](https://learn.microsoft.com/en-us/powershell
 
 Discovery cache keys include resolved instance, username, and response shape. `-Refresh` replaces a cached entry; `-NoCache` bypasses caching for sensitive reads, permission changes, and post-write proof. Cached admin results cannot prove another persona's access.
 
-`Set-ServiceNowUpdateSetContext.ps1` requires a new snapshot filename with a writable parent directory. It validates resumed sets as in-progress, non-Default, and scope-matching before writes. Restore checks instance/username; verify legacy snapshot origin locally before adding missing binding fields. `Save-ServiceNowCustomerUpdate.ps1 -UpdateSetSysId` asserts the capture destination; correct context and recapture on mismatch.
+`Set-ServiceNowUpdateSetContext.ps1` requires a new snapshot filename with a writable parent directory. It validates resumed sets as in-progress, non-Default, and scope-matching before writes. Keep the immutable snapshot and its `.applied.jsonl` sidecar together. Restore checks origin, principal, preference ID and last verified value, then re-reads changes. A conflict returns exit 2 and leaves that preference untouched. Manually reconcile legacy snapshots or unconfirmed writes without a journal. Concurrent changes between compare and write remain possible. `Save-ServiceNowCustomerUpdate.ps1 -UpdateSetSysId` asserts the capture destination; correct context and recapture on mismatch.

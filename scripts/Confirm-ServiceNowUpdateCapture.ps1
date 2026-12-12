@@ -1,6 +1,7 @@
 param(
   [Parameter(Mandatory = $true)]
-  [string]$UpdateSetSysId,
+  [ValidatePattern('^[a-f0-9]{32}$')][string]$UpdateSetSysId,
+  [ValidateRange(1,1000)][int]$MaxPages = 50,
 
   [string]$ExpectedApplication,
   [string[]]$Names,
@@ -10,45 +11,30 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$tableScript = Join-Path $PSScriptRoot 'Invoke-ServiceNowTable.ps1'
-
-$query = "update_set=$UpdateSetSysId"
-if ($Names -and $Names.Count -gt 0) {
-  $query += '^nameIN' + ($Names -join ',')
+. "$PSScriptRoot/_ServiceNowToolkitCommon.ps1"
+if ($Names -and @($Names | Where-Object { [string]::IsNullOrWhiteSpace($_) }).Count) { throw 'Empty capture name.' }
+if (!$ExpectedApplication -and !$Names) { throw 'Specify -Names or -ExpectedApplication to verify capture.' }
+$params = @{
+  Table='sys_update_xml'; Query="update_set=$UpdateSetSysId"
+  Fields='sys_id,name,update_set,application,target_name,type,action,sys_created_on'
+  Limit=200; DisplayValue='all'; ExcludeReferenceLink=$true
+  Profile=$Profile; EnvPath=$EnvPath; Instance=$Instance
+  NoCache=$true; AllPages=$true; MaxPages=$MaxPages
 }
-
-$invokeParams = @{
-  Table = 'sys_update_xml'
-  Query = $query
-  Fields = 'sys_id,name,update_set,application,target_name,type,sys_created_on'
-  Limit = 200
-  DisplayValue = 'all'
-  ExcludeReferenceLink = $true
-}
-if ($Profile) { $invokeParams.Profile = $Profile }
-if ($EnvPath) { $invokeParams.EnvPath = $EnvPath }
-if ($Instance) { $invokeParams.Instance = $Instance }
-
-$response = (& $tableScript @invokeParams) | ConvertFrom-Json
-$rows = if ($response.result) { @($response.result) } else { @() }
+$response = Invoke-ServiceNowToolkitTable @params
+$all = @($response.result)
+$rows = @($all | Where-Object { !$Names -or $_.name.value -in $Names })
 $apps = @($rows | ForEach-Object { $_.application.value } | Sort-Object -Unique)
-$missing = @()
-if ($Names) {
-  $found = @($rows | ForEach-Object { $_.name.value })
-  $missing = @($Names | Where-Object { $_ -notin $found })
-}
-
-$ok = $true
-if ($ExpectedApplication -and (@($apps | Where-Object { $_ -ne $ExpectedApplication }).Count -gt 0)) { $ok = $false }
-if ($missing.Count -gt 0) { $ok = $false }
-
-$result = [ordered]@{
-  ok = $ok
-  count = $rows.Count
-  applications = $apps
-  missing_names = $missing
-  rows = $rows
-}
-
-$result | ConvertTo-Json -Depth 12
-if (-not $ok) { exit 2 }
+$found = @($rows | ForEach-Object { $_.name.value })
+$missing = @($Names | Where-Object { $_ -and $_ -notin $found })
+$duplicates = @($found | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name)
+$status = if (!$all.Count) { 'empty' }
+  elseif (@($all | Where-Object { !$_.name.value -or $_.update_set.value -ne $UpdateSetSysId }).Count -or
+          @($rows | Where-Object { !$_.application.value }).Count) { 'inconclusive' }
+  elseif ($missing.Count -or $duplicates.Count -or ($ExpectedApplication -and @($apps | Where-Object { $_ -ne $ExpectedApplication }).Count)) { 'incomplete' }
+  else { 'complete' }
+[ordered]@{
+  ok=($status -eq 'complete'); status=$status; count=$rows.Count; pages=$response.pages
+  applications=$apps; missing_names=$missing; duplicate_names=$duplicates; rows=$rows
+} | ConvertTo-Json -Depth 12
+if ($status -ne 'complete') { exit 2 }

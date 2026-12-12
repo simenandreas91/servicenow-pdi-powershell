@@ -1,0 +1,21 @@
+name: Offline toolkit checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  offline:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Check repository boundaries
+        shell: pwsh
+        run: |
+          $unexpected = git ls-files | Where-Object { $_ -notmatch '^(SKILL\.md|\.gitignore|agents/openai\.yaml|\.github/workflows/toolkit\.yml|scripts/[\w-]+\.ps1|references/[\w-]+\.md|assets/templates/[\w-]+\.(js|md)|tests/[\w.-]+\.(ps1|cjs))$' }
+          if ($unexpected) { throw 'Unexpected tracked artifacts. Review private data before publishing.' }
+      - name: Offline regression and benchmarks
+        shell: pwsh
+        run: ./tests/Run.ps1 -Benchmark

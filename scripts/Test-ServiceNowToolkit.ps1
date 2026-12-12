@@ -228,6 +228,45 @@ try {
     Assert-Throws { & (Join-Path $toolkitRoot 'Restore-ServiceNowPreferenceSnapshot.ps1') -Profile qa -EnvPath $envB -SnapshotPath $snapshotPath } '*does not match*'
   }
 
+  Test-Case 'capture rejects empty, missing and ambiguous evidence' {
+    $checker=Join-Path $toolkitRoot 'Confirm-ServiceNowUpdateCapture.ps1'
+    $id='a'*32
+    $empty=& $checker @argsA -UpdateSetSysId $id -ExpectedApplication global | ConvertFrom-Json
+    Assert-True (!$empty.ok -and $empty.status -eq 'empty' -and $empty.rows.Count -eq 0) 'Empty capture passed.'
+    $state.handler={
+      param($request)
+      $row=[pscustomobject]@{sys_id=@{value='1'*32};name=@{value='fixture'};update_set=@{value='a'*32};application=@{value='global'}}
+      @{data=[pscustomobject]@{result=@($row)};headers=@{}}
+    }
+    $missing=& $checker @argsA -UpdateSetSysId $id -Names fixture,other | ConvertFrom-Json
+    Assert-True (!$missing.ok -and $missing.missing_names -contains 'other') 'Missing names passed.'
+    $wrong=& $checker @argsA -UpdateSetSysId $id -ExpectedApplication ('b'*32) | ConvertFrom-Json
+    Assert-True (!$wrong.ok) 'Wrong scope passed.'
+    $exact=& $checker @argsA -UpdateSetSysId $id -Names fixture -ExpectedApplication global | ConvertFrom-Json
+    Assert-True ($exact.ok -and $exact.rows.Count -eq 1) 'Expected exact capture.'
+    $state.handler={param($request) @{data=[pscustomobject]@{result=@(@{name='same'},@{name='same'})};headers=@{}}}
+    Assert-Throws { & (Join-Path $toolkitRoot 'Get-ServiceNowUpdateSetSummary.ps1') @argsA -Name same -NoCache } '*Ambiguous*'
+  }
+
+  Test-Case 'truncated pages never become complete cached collections' {
+    $state.handler={param($request) @{data=[pscustomobject]@{result=@()};headers=@{Link='<https://a.example.invalid/?sysparm_offset=2>;rel="next"'}}}
+    Assert-Throws { Invoke-ServiceNowToolkitTable @argsA -Table sys_script -AllPages -Limit 2 -MaxPages 1 -CachePath $testRoot } '*budget*'
+    $state.handler={param($request) @{data=[pscustomobject]@{result=@()};headers=@{'X-Total-Count'='5'}}}
+    Assert-Throws { Invoke-ServiceNowToolkitTable @argsA -Table sys_script -AllPages -Limit 2 -MaxPages 1 -CachePath $testRoot } '*Missing next link*'
+    $state.handler={param($request) @{data=[pscustomobject]@{result=@()};headers=@{Link='<https://a.example.invalid/>;rel="next"'}}}
+    Assert-Throws { Invoke-ServiceNowToolkitTable @argsA -Table sys_script -AllPages -NoCache } '*malformed*'
+    Assert-True ($state.calls -eq 3) 'A partial page was cached.'
+  }
+
+  Test-Case 'validation requires evidence and checks actual flow execution state' {
+    $validation=Join-Path $toolkitRoot 'Invoke-ServiceNowValidation.ps1'
+    $state.handler={param($request) @{data=[pscustomobject]@{result=[pscustomobject]@{sys_id='1'*32;state='COMPLETE'}};headers=@{}}}
+    $checked=& $validation @argsA -Action CheckRecord -SysId ('1'*32) -Table incident -ExpectedField short_description -ExpectedValue '' | ConvertFrom-Json
+    Assert-True (!$checked.passed) 'Missing field was treated as an empty value.'
+    $checked=& $validation @argsA -Action CheckFlowExecution -SysId ('1'*32) -ExpectedValue COMPLETE | ConvertFrom-Json
+    Assert-True ($checked.passed -and !$checked.outcome_verified) 'Flow context proof misstated.'
+  }
+
   Test-Case 'capture mismatch fails without moving customer updates' {
     $state.webHandler = {
       param($request)
@@ -265,6 +304,10 @@ try {
     $switched = & $context @argsA -Scope global -UpdateSetSysId ('c'*32) -UserSysId ('d'*32) -SnapshotPath $snapshotPath | ConvertFrom-Json
     Assert-True ($switched.update_set_sys_id -eq ('c'*32)) 'Wrong selected update set.'
     Assert-True ($state.preferences['apps.current_app'] -eq 'global' -and $state.preferences['sys_update_set'] -eq ('c'*32)) 'Context did not switch.'
+    $state.preferences['sys_update_set']='someone_else'
+    $conflict=& (Join-Path $toolkitRoot 'Restore-ServiceNowPreferenceSnapshot.ps1') @argsA -SnapshotPath $snapshotPath | ConvertFrom-Json
+    Assert-True (!$conflict.ok -and $state.preferences['sys_update_set'] -eq 'someone_else') 'Concurrent developer selection overwritten.'
+    $state.preferences['sys_update_set']='c'*32
     & (Join-Path $toolkitRoot 'Restore-ServiceNowPreferenceSnapshot.ps1') @argsA -SnapshotPath $snapshotPath | Out-Null
     Assert-True ($state.preferences['apps.current_app'] -eq 'old_scope' -and $state.preferences['sys_update_set'] -eq 'old_set' -and $state.preferences['updateSetForScopeglobal'] -eq 'old_scoped_set') 'Original preferences were not restored.'
   }

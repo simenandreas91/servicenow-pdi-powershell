@@ -28,7 +28,9 @@ function Invoke-ServiceNowToolkitTable {
     [Parameter(Mandatory = $true)][string]$Table,
     [string]$Query,
     [string]$Fields,
-    [int]$Limit = 100,
+    [ValidateRange(1,10000)][int]$Limit = 100,
+    [switch]$AllPages,
+    [ValidateRange(1,100000)][int]$MaxPages = 50,
     [ValidateSet('false', 'true', 'all')][string]$DisplayValue = 'all',
     [switch]$ExcludeReferenceLink,
     [string]$Profile,
@@ -45,7 +47,9 @@ function Invoke-ServiceNowToolkitTable {
   # Key by resolved destination and principal, not optional caller arguments.
   # Passwords/tokens must never enter the key or cache payload.
   $cacheInput = [ordered]@{
-    version = 2
+    version = 3
+    all_pages = [bool]$AllPages
+    max_pages = $MaxPages
     table = $Table
     query = $Query
     fields = $Fields
@@ -83,7 +87,29 @@ function Invoke-ServiceNowToolkitTable {
   if ($EnvPath) { $params.EnvPath = $EnvPath }
   $params.Instance = $connection.Instance
 
-  $response = & $tableScript @params
+  if ($AllPages) {
+    # Never expose or cache a partial collection as a successful read.
+    $params.Query = (($Query, 'ORDERBYsys_id' | Where-Object { $_ }) -join '^')
+    $params.IncludePaginationInfo = $true
+    $params.Offset = 0
+    $items = [Collections.Generic.List[object]]::new()
+    $seen = [Collections.Generic.HashSet[string]]::new()
+    $pages = 0
+    do {
+      if (++$pages -gt $MaxPages) { throw "Incomplete $Table collection. Page budget reached ($MaxPages)." }
+      $page = & $tableScript @params
+      if ($page.result -isnot [array] -or $null -eq $page.pagination) { throw "Incomplete $Table page. Expected an array and pagination." }
+      foreach ($item in $page.result) {
+        $key = Convert-ServiceNowToolkitValue $item.sys_id
+        if ($key -and !$seen.Add($key)) { throw "Duplicate row during $Table pagination. Refresh before relying on results." }
+        $items.Add($item)
+      }
+      $params.Offset = $page.pagination.next_offset
+    } while ($null -ne $params.Offset)
+    $response = [pscustomobject]@{ result=$items.ToArray(); complete=$true; pages=$pages }
+  } else {
+    $response = & $tableScript @params
+  }
   if (-not $NoCache) {
     $temporaryFile = "$cacheFile.$([guid]::NewGuid().ToString('N')).tmp"
     try {

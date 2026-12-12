@@ -62,7 +62,8 @@ function Get-ScopeSysId {
 function Get-Preference {
   param([string]$Name)
   $query = "user=$UserSysId^name=$Name"
-  $response = Invoke-Table -Table 'sys_user_preference' -Query $query -Fields 'sys_id,name,value,user' -Limit 1
+  $response = Invoke-Table -Table 'sys_user_preference' -Query $query -Fields 'sys_id,name,value,user' -Limit 2
+  if (@($response.result).Count -gt 1) { throw "Ambiguous preference $Name." }
   if ($response.result -and $response.result.Count -gt 0) { return $response.result[0] }
   return $null
 }
@@ -70,6 +71,10 @@ function Get-Preference {
 function Set-Preference {
   param([string]$Name, [string]$Value)
   $existing = Get-Preference -Name $Name
+  $before = @($snapshot.preferences | Where-Object name -eq $Name)[0]
+  if ($existing.sys_id -ne $before.sys_id -or $existing.value -cne $before.value) {
+    throw "Preference changed while switching context: $Name."
+  }
   $body = @{ user = $UserSysId; name = $Name; value = $Value } | ConvertTo-Json
   if ($existing) {
     Invoke-Table -Method PATCH -Table 'sys_user_preference' -SysId $existing.sys_id -Fields 'sys_id,name,value,user' -DisplayValue all -BodyJson $body | Out-Null
@@ -100,6 +105,7 @@ $snapshot = [ordered]@{
   user_name = $connection.UserName
   user_sys_id = $UserSysId
   scope_sys_id = $scopeSysId
+  schema = 2
   captured_at = (Get-Date).ToString('o')
   preferences = @()
 }
@@ -123,7 +129,17 @@ try {
   $snapshotFile.Write($snapshotBytes, 0, $snapshotBytes.Length)
 } finally { $snapshotFile.Dispose() }
 
-Set-Preference -Name 'apps.current_app' -Value $scopeSysId | Out-Null
+# Keep the original snapshot immutable. Record only verified writes in its sidecar.
+$journal = "$SnapshotPath.applied.jsonl"
+$stream = [IO.File]::Open($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($journal), 'CreateNew', 'Write', 'None')
+$stream.Dispose()
+function Set-VerifiedPreference([string]$Name,[string]$Value) {
+  $id = Set-Preference -Name $Name -Value $Value
+  $after = Get-Preference -Name $Name
+  if (!$id -or $after.sys_id -ne $id -or $after.value -cne $Value) { throw "Cannot verify preference $Name. Inspect before resuming." }
+  @{ name=$Name; sys_id=$id; value=$Value } | ConvertTo-Json -Compress | Add-Content -LiteralPath $journal -Encoding utf8
+}
+Set-VerifiedPreference -Name 'apps.current_app' -Value $scopeSysId
 
 if (-not $UpdateSetSysId) {
   if (-not $Name) { throw 'Provide -Name when -UpdateSetSysId is omitted.' }
@@ -135,14 +151,15 @@ if (-not $UpdateSetSysId) {
   } | ConvertTo-Json
   $created = Invoke-Table -Method POST -Table 'sys_update_set' -Fields 'sys_id,name,state,application,description' -DisplayValue all -BodyJson $body
   $UpdateSetSysId = $created.result.sys_id.value
+  if ($UpdateSetSysId -notmatch '^[a-f0-9]{32}$') { throw 'Missing created update set ID. Inspect before resuming.' }
   $actualApplication = $created.result.application.value
   if ($actualApplication -ne $scopeSysId) {
     throw "Created update set in application '$actualApplication', expected '$scopeSysId'. Restore preferences before retrying."
   }
 }
 
-Set-Preference -Name "updateSetForScope$scopeSysId" -Value $UpdateSetSysId | Out-Null
-Set-Preference -Name 'sys_update_set' -Value $UpdateSetSysId | Out-Null
+Set-VerifiedPreference -Name "updateSetForScope$scopeSysId" -Value $UpdateSetSysId
+Set-VerifiedPreference -Name 'sys_update_set' -Value $UpdateSetSysId
 
 [ordered]@{
   scope_sys_id = $scopeSysId

@@ -3,8 +3,10 @@ param(
   [switch]$TablesOnly,
   [switch]$Artifacts,
   [switch]$IncludeBodies,
+  [switch]$Incremental,
+  [ValidateRange(0, 60)][int]$OverlapMinutes = 2,
   [string]$OutputPath,
-  [ValidateRange(1, 10000)][int]$PageSize = 500,
+  [ValidateRange(1, 1000)][int]$PageSize = 500,
   [ValidateRange(1, 100000)][int]$MaxPagesPerTable = 1000,
   [string]$Profile,
   [string]$EnvPath,
@@ -14,71 +16,16 @@ param(
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/Resolve-ServiceNowConnection.ps1"
 
-function Invoke-ServiceNowIndexTablePage {
-  param(
-    [Parameter(Mandatory = $true)][string]$Table,
-    [string]$Query,
-    [string]$Fields,
-    [int]$Limit,
-    [int]$Offset,
-    [string]$InstanceUrl
-  )
-
-  & (Join-Path $PSScriptRoot 'Invoke-ServiceNowTable.ps1') -Table $Table -Query $Query -Fields $Fields `
-    -Limit $Limit -Offset $Offset -DisplayValue all -ExcludeReferenceLink -AsObject -IncludePaginationInfo `
-    -Profile $Profile -EnvPath $EnvPath -Instance $InstanceUrl
-}
+. "$PSScriptRoot/_ServiceNowToolkitCommon.ps1"
 
 function Get-ServiceNowIndexRows {
-  param(
-    [Parameter(Mandatory = $true)][string]$Table,
-    [string]$Query,
-    [string]$Fields,
-    [int]$PageSize,
-    [string]$InstanceUrl
-  )
-
-  $rows = [System.Collections.Generic.List[object]]::new()
-  $offset = 0
-  $pageCount = 0
-  # Deterministic tie-breaker; pagination is still not a transactional snapshot.
-  $Query = if ($Query) { "$Query^ORDERBYsys_id" } else { 'ORDERBYsys_id' }
-  while ($true) {
-    $response = Invoke-ServiceNowIndexTablePage `
-      -Table $Table `
-      -Query $Query `
-      -Fields $Fields `
-      -Limit $PageSize `
-      -Offset $offset `
-      -InstanceUrl $InstanceUrl
-
-    $page = @($response.result)
-    foreach ($row in $page) { $rows.Add($row) }
-    $pageCount++
-    # ACL filtering can leave a short/empty page with a valid next link.
-    if ($null -eq $response.pagination.next_offset) { break }
-    if ($pageCount -ge $MaxPagesPerTable) { throw "Index page budget reached for '$Table'. Narrow the scope or deliberately raise -MaxPagesPerTable." }
-    $offset = $response.pagination.next_offset
+  param([string]$Table,[string]$Query,[string]$Fields,[int]$PageSize,[string]$InstanceUrl)
+  $params=@{
+    Table=$Table; Query=$Query; Fields=$Fields; Limit=$PageSize; Instance=$InstanceUrl
+    AllPages=$true; MaxPages=$MaxPagesPerTable; NoCache=$true; ExcludeReferenceLink=$true
+    Profile=$Profile; EnvPath=$EnvPath
   }
-  return @($rows)
-}
-
-function Convert-ServiceNowIndexValue {
-  param($Value)
-
-  if ($null -eq $Value) { return $null }
-  if ($Value.PSObject.Properties.Name -contains 'value') { return $Value.value }
-  return $Value
-}
-
-function Convert-ServiceNowIndexRow {
-  param($Row)
-
-  $out = [ordered]@{}
-  foreach ($prop in $Row.PSObject.Properties) {
-    $out[$prop.Name] = Convert-ServiceNowIndexValue -Value $prop.Value
-  }
-  return [pscustomobject]$out
+  (Invoke-ServiceNowToolkitTable @params).result
 }
 
 function Get-ServiceNowIndexProp {
@@ -139,20 +86,43 @@ if (-not (Test-Path -LiteralPath $OutputPath)) {
 }
 $OutputPath = (Resolve-Path -LiteralPath $OutputPath).Path
 
+$previousMetadata = $null
+$previousArtifacts = @()
+if ($Incremental) {
+  foreach ($name in @('metadata.json', 'artifacts.json', 'tables.json', 'fields.json', 'choices.json')) {
+    if (-not (Test-Path -LiteralPath (Join-Path $OutputPath $name))) { throw "Incremental refresh requires existing $name. Run a full build." }
+  }
+  $previousMetadata = Get-Content -LiteralPath (Join-Path $OutputPath 'metadata.json') -Raw | ConvertFrom-Json
+  $previousArtifacts = @(Get-Content -LiteralPath (Join-Path $OutputPath 'artifacts.json') -Raw | ConvertFrom-Json)
+  if (-not $previousMetadata.artifacts_requested -or @('complete','stale_possible') -notcontains $previousMetadata.completeness) { throw 'Incremental refresh requires a complete artifact index. Run a full build.' }
+  if ([bool]$previousMetadata.include_bodies -ne [bool]$IncludeBodies -or [bool]$TablesOnly -or -not $Artifacts) { throw 'Incremental refresh requires -Artifacts and the same -IncludeBodies setting.' }
+  if (-not $previousMetadata.generated_at) { throw 'Previous index has no refresh watermark. Run a full build.' }
+}
+
 $connection = Resolve-ServiceNowConnection -Profile $Profile -Instance $Instance -EnvPath $EnvPath
 
+$principal = Get-ServiceNowToolkitCacheKey "$($connection.Instance)|$($connection.UserName)"
+if ($Incremental -and ($previousMetadata.principal_hash -ne $principal -or $previousMetadata.instance -ne $connection.Instance -or $previousMetadata.scope -ne $Scope -or $previousMetadata.profile -ne $connection.Profile)) {
+  throw 'Previous index destination, profile, or scope differs. Run a full build.'
+}
 $scopeFilter = $null
 if (-not [string]::IsNullOrWhiteSpace($Scope)) {
-  . (Join-Path $PSScriptRoot '_ServiceNowToolkitCommon.ps1')
   $scopeFilter = (Resolve-ServiceNowToolkitScope -Scope $Scope -Profile $Profile -EnvPath $EnvPath -Instance $connection.Instance -NoCache).sys_id
 }
 
 $metadata = [ordered]@{
   generated_at = (Get-Date).ToString('o')
   instance = $connection.Instance
+  principal_hash = $principal
   profile = $connection.Profile
   scope = $Scope
   include_bodies = [bool]$IncludeBodies
+  artifacts_requested = [bool]($Artifacts -and -not $TablesOnly)
+  refresh_mode = if ($Incremental) { 'incremental' } else { 'full' }
+  previous_generated_at = if ($Incremental) { $previousMetadata.generated_at } else { $null }
+  completeness = 'complete'
+  stale_reasons = @()
+  table_status = @()
 }
 
 $tablesQuery = 'nameISNOTEMPTY^ORDERBYname'
@@ -163,12 +133,12 @@ $tableRows = Get-ServiceNowIndexRows `
   -Fields 'sys_id,name,label,super_class,sys_scope,sys_package,is_extendable,number_ref,access,create_access,read_access,update_access,delete_access,sys_updated_on' `
   -PageSize $PageSize `
   -InstanceUrl $connection.Instance
-$tables = @($tableRows | ForEach-Object { Convert-ServiceNowIndexRow -Row $_ })
+$tables = @($tableRows | ForEach-Object { Convert-ServiceNowToolkitRow -Row $_ })
 $indexedTableNames = @($tables | ForEach-Object { $_.name } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
 
 $fields = @()
 $choices = @()
-$artifactsOut = @()
+$artifactsOut = [Collections.Generic.List[object]]::new()
 $symbols = [System.Collections.Generic.List[object]]::new()
 $edges = [System.Collections.Generic.List[object]]::new()
 
@@ -182,8 +152,7 @@ if (-not $TablesOnly) {
     -PageSize $PageSize `
     -InstanceUrl $connection.Instance
   $fields = @($dictionaryRows | ForEach-Object {
-      $row = Convert-ServiceNowIndexRow -Row $_
-      Add-ServiceNowIndexEdge -Edges $edges -Type references -FromTable sys_dictionary -FromSysId $row.sys_id -ToTable sys_db_object -ToKey $row.reference
+      $row = Convert-ServiceNowToolkitRow -Row $_
       $row
     })
 
@@ -196,7 +165,7 @@ if (-not $TablesOnly) {
       -Fields 'sys_id,name,element,value,label,sequence,dependent_value,language,inactive,sys_updated_on' `
       -PageSize $PageSize `
       -InstanceUrl $connection.Instance
-    $choices = @($choiceRows | ForEach-Object { Convert-ServiceNowIndexRow -Row $_ })
+    $choices = @($choiceRows | ForEach-Object { Convert-ServiceNowToolkitRow -Row $_ })
   }
 }
 
@@ -209,15 +178,27 @@ if ($Artifacts -and -not $TablesOnly) {
     @{ table = 'sys_security_acl'; fields = 'sys_id,name,operation,type,active,admin_overrides,sys_scope,sys_package,sys_updated_on'; body = 'script,condition'; key = 'name'; symbol = 'acl'; table_field = 'name' },
     @{ table = 'sysevent_register'; fields = 'sys_id,event_name,table,description,queue,sys_scope,sys_package,sys_updated_on'; body = ''; key = 'event_name'; symbol = 'event'; table_field = 'table' },
     @{ table = 'sysevent_email_action'; fields = 'sys_id,name,event_name,collection,subject,active,generation_type,sys_scope,sys_package,sys_updated_on'; body = 'advanced_condition'; key = 'name'; symbol = 'notification'; table_field = 'collection' },
-    @{ table = 'sys_rest_message'; fields = 'sys_id,name,rest_endpoint,active,sys_scope,sys_package,sys_updated_on'; body = ''; key = 'name'; symbol = 'rest_message'; table_field = $null },
+    @{ table = 'sys_rest_message'; fields = 'sys_id,name,active,sys_scope,sys_package,sys_updated_on'; body = ''; key = 'name'; symbol = 'rest_message'; table_field = $null },
     @{ table = 'sys_transform_map'; fields = 'sys_id,name,source_table,target_table,active,sys_scope,sys_package,sys_updated_on'; body = 'script'; key = 'name'; symbol = 'transform_map'; table_field = 'target_table' },
     @{ table = 'sys_data_source'; fields = 'sys_id,name,type,import_set_table_name,sys_scope,sys_package,sys_updated_on'; body = 'data_loader,parsing_script'; key = 'name'; symbol = 'data_source'; table_field = 'import_set_table_name' },
     @{ table = 'sp_widget'; fields = 'sys_id,name,id,sys_scope,sys_package,sys_updated_on'; body = 'template,script,client_script,css,link'; key = 'name'; symbol = 'sp_widget'; table_field = $null },
+    @{ table = 'sys_ui_policy'; fields = 'sys_id,short_description,table,active,sys_scope,sys_updated_on'; body = 'conditions,script_true,script_false'; key = 'short_description'; symbol = 'ui_policy'; table_field = 'table' },
+    @{ table = 'sys_hub_flow'; fields = 'sys_id,name,active,sys_scope,sys_updated_on'; body = ''; key = 'name'; symbol = 'flow'; table_field = $null },
+    @{ table = 'sys_ux_app_route'; fields = 'sys_id,name,route,screen_type,sys_scope,sys_updated_on'; body = ''; key = 'name'; symbol = 'route'; table_field = $null },
+    @{ table = 'sys_ux_screen'; fields = 'sys_id,name,screen_type,macroponent,sys_scope,sys_updated_on'; body = ''; key = 'name'; symbol = 'variant'; table_field = $null },
+    @{ table = 'sys_declarative_action_assignment'; fields = 'sys_id,action,table,active,sys_scope,sys_updated_on'; body = ''; key = 'action'; symbol = 'declarative_action'; table_field = 'table' },
+    @{ table = 'sc_cat_item'; fields = 'sys_id,name,active,flow_designer_flow,sys_scope,sys_updated_on'; body = ''; key = 'name'; symbol = 'catalog_item'; table_field = $null },
+    @{ table = 'item_option_new'; fields = 'sys_id,name,cat_item,variable_set,sys_scope,sys_updated_on'; body = ''; key = 'name'; symbol = 'catalog_variable'; table_field = $null },
+    @{ table = 'sys_scope_privilege'; fields = 'sys_id,source_scope,target_scope,target_name,operation,status,sys_scope,sys_updated_on'; body = ''; key = 'target_name'; symbol = 'cross_scope'; table_field = $null },
     @{ table = 'sys_app_module'; fields = 'sys_id,title,name,application,link_type,table,active,order,sys_scope,sys_package,sys_updated_on'; body = ''; key = 'title'; symbol = 'module'; table_field = 'table' }
   )
 
   foreach ($config in $artifactConfigs) {
     $query = 'sys_idISNOTEMPTY^ORDERBYsys_updated_on'
+    if ($Incremental) {
+      $watermark = ([datetimeoffset]::Parse($previousMetadata.generated_at)).AddMinutes(-$OverlapMinutes).UtcDateTime.ToString('yyyy-MM-dd HH:mm:ss')
+      $query = "sys_updated_on>=$watermark^ORDERBYsys_updated_on"
+    }
     if ($scopeFilter) { $query = "sys_scope=$scopeFilter^$query" }
     $fieldsForRead = $config.fields
     if ($IncludeBodies -and -not [string]::IsNullOrWhiteSpace($config.body)) {
@@ -232,15 +213,21 @@ if ($Artifacts -and -not $TablesOnly) {
         -PageSize $PageSize `
         -InstanceUrl $connection.Instance
     } catch {
-      $artifactsOut += [pscustomobject]@{
-        artifact_table = $config.table
-        error = $_.Exception.Message
-      }
+      $metadata.completeness = 'partial'
+      $metadata.table_status += [pscustomobject]@{ table = $config.table; status = 'failed'; error = $_.Exception.Message }
+      if ($Incremental) { throw "Incremental refresh failed for '$($config.table)'; existing index was left intact." }
       continue
     }
 
+    $metadata.table_status += [pscustomobject]@{ table = $config.table; status = 'ok'; fetched = @($rows).Count }
+    if ($Incremental) {
+      $changedIds = @{}; foreach ($rawRow in $rows) { $changedIds[[string](Convert-ServiceNowToolkitValue $rawRow.sys_id)] = $true }
+      foreach ($old in $previousArtifacts) {
+        if ($old.artifact_table -eq $config.table -and !$changedIds.ContainsKey([string]$old.sys_id)) { $artifactsOut.Add($old) }
+      }
+    }
     foreach ($rawRow in $rows) {
-      $row = Convert-ServiceNowIndexRow -Row $rawRow
+      $row = Convert-ServiceNowToolkitRow -Row $rawRow
       $name = Get-ServiceNowIndexProp -Object $row -Name $config.key
       $targetTable = if ($config.table_field) { Get-ServiceNowIndexProp -Object $row -Name $config.table_field } else { $null }
       $record = [ordered]@{
@@ -254,24 +241,53 @@ if ($Artifacts -and -not $TablesOnly) {
         updated = $row.sys_updated_on
         record = $row
       }
-      $artifactsOut += [pscustomobject]$record
-
-      Add-ServiceNowIndexSymbol -Symbols $symbols -Kind $config.symbol -Name $name -Table $config.table -SysId $row.sys_id
-      if ($config.table -eq 'sys_script_include') {
-        Add-ServiceNowIndexSymbol -Symbols $symbols -Kind api_name -Name $row.api_name -Table $config.table -SysId $row.sys_id
-      }
-      if ($config.table -eq 'sysevent_register') {
-        Add-ServiceNowIndexEdge -Edges $edges -Type triggers -FromTable $config.table -FromSysId $row.sys_id -ToTable sys_db_object -ToKey $row.table
-      } elseif ($config.table -eq 'sysevent_email_action') {
-        Add-ServiceNowIndexEdge -Edges $edges -Type notifies -FromTable $config.table -FromSysId $row.sys_id -ToTable sysevent_register -ToKey $row.event_name
-        Add-ServiceNowIndexEdge -Edges $edges -Type runs_on -FromTable $config.table -FromSysId $row.sys_id -ToTable sys_db_object -ToKey $row.collection
-      } elseif ($config.table -eq 'sys_security_acl') {
-        Add-ServiceNowIndexEdge -Edges $edges -Type secures -FromTable $config.table -FromSysId $row.sys_id -ToTable sys_db_object -ToKey $row.name
-      } elseif ($targetTable) {
-        Add-ServiceNowIndexEdge -Edges $edges -Type runs_on -FromTable $config.table -FromSysId $row.sys_id -ToTable sys_db_object -ToKey $targetTable
-      }
+      $artifactsOut.Add([pscustomobject]$record)
     }
   }
+}
+
+# Rebuild artifact-derived symbols and edges from the merged records, so updated
+# artifacts cannot leave stale relationships in the local graph.
+$tableNames = @{}
+foreach ($table in $tables) { $tableNames[$table.sys_id]=$table.name }
+foreach ($table in $tables) {
+  if ($table.super_class -and $tableNames.ContainsKey($table.super_class)) {
+    Add-ServiceNowIndexEdge $edges extends sys_db_object $table.sys_id sys_db_object $tableNames[$table.super_class]
+  }
+}
+$kinds=@{}
+foreach ($config in $artifactConfigs) { $kinds[$config.table]=$config.symbol }
+foreach ($field in $fields) {
+  Add-ServiceNowIndexEdge -Edges $edges -Type references -FromTable sys_dictionary -FromSysId $field.sys_id -ToTable sys_db_object -ToKey $field.reference
+}
+foreach ($artifact in $artifactsOut) {
+  $kind=$kinds[$artifact.artifact_table]
+  switch ($artifact.artifact_table) {
+    'sc_cat_item' { Add-ServiceNowIndexEdge $edges fulfills_with sc_cat_item $artifact.sys_id sys_hub_flow $artifact.record.flow_designer_flow }
+    'item_option_new' { Add-ServiceNowIndexEdge $edges variable_of item_option_new $artifact.sys_id sc_cat_item $artifact.record.cat_item }
+    'sys_ux_screen' { Add-ServiceNowIndexEdge $edges variant_of sys_ux_screen $artifact.sys_id sys_ux_screen_type $artifact.record.screen_type }
+    'sys_ux_app_route' { Add-ServiceNowIndexEdge $edges routes_to sys_ux_app_route $artifact.sys_id sys_ux_screen_type $artifact.record.screen_type }
+    'sys_scope_privilege' { Add-ServiceNowIndexEdge $edges requests_scope sys_scope_privilege $artifact.sys_id sys_scope $artifact.record.target_scope }
+  }
+  Add-ServiceNowIndexSymbol -Symbols $symbols -Kind $kind -Name $artifact.name -Table $artifact.artifact_table -SysId $artifact.sys_id
+  if ($artifact.artifact_table -eq 'sys_script_include') {
+    Add-ServiceNowIndexSymbol -Symbols $symbols -Kind api_name -Name $artifact.record.api_name -Table $artifact.artifact_table -SysId $artifact.sys_id
+  }
+  $type = switch ($artifact.artifact_table) {
+    'sysevent_register' { 'triggers' }
+    'sysevent_email_action' { 'runs_on' }
+    'sys_security_acl' { 'secures' }
+    default { 'runs_on' }
+  }
+  $target = if ($artifact.artifact_table -eq 'sysevent_register') { $artifact.record.table } elseif ($artifact.artifact_table -eq 'sys_security_acl') { $artifact.name } else { $artifact.target_table }
+  Add-ServiceNowIndexEdge -Edges $edges -Type $type -FromTable $artifact.artifact_table -FromSysId $artifact.sys_id -ToTable sys_db_object -ToKey $target
+  if ($artifact.artifact_table -eq 'sysevent_email_action') {
+    Add-ServiceNowIndexEdge -Edges $edges -Type notifies -FromTable $artifact.artifact_table -FromSysId $artifact.sys_id -ToTable sysevent_register -ToKey $artifact.record.event_name
+  }
+}
+if ($Incremental) {
+  $metadata.completeness = 'stale_possible'
+  $metadata.stale_reasons = @('Deletes and records whose sys_updated_on did not advance are not detected by incremental refresh; run a full build to verify.')
 }
 
 $files = [ordered]@{
@@ -284,13 +300,17 @@ $files = [ordered]@{
   edges = Join-Path $OutputPath 'edges.json'
 }
 
-$metadata | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $files.metadata -Encoding UTF8
-$tables | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $files.tables -Encoding UTF8
-$fields | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $files.fields -Encoding UTF8
-$choices | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $files.choices -Encoding UTF8
-$artifactsOut | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $files.artifacts -Encoding UTF8
-@($symbols) | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $files.symbols -Encoding UTF8
-@($edges) | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $files.edges -Encoding UTF8
+$pending = [ordered]@{}
+foreach ($key in $files.Keys) { $pending[$key] = "$($files[$key]).$([guid]::NewGuid().ToString('N')).tmp" }
+$metadata | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $pending.metadata -Encoding UTF8
+ConvertTo-Json -InputObject @($tables) -Depth 12 | Set-Content -LiteralPath $pending.tables -Encoding UTF8
+ConvertTo-Json -InputObject @($fields) -Depth 12 | Set-Content -LiteralPath $pending.fields -Encoding UTF8
+ConvertTo-Json -InputObject @($choices) -Depth 12 | Set-Content -LiteralPath $pending.choices -Encoding UTF8
+ConvertTo-Json -InputObject @($artifactsOut) -Depth 20 | Set-Content -LiteralPath $pending.artifacts -Encoding UTF8
+ConvertTo-Json -InputObject @($symbols) -Depth 8 | Set-Content -LiteralPath $pending.symbols -Encoding UTF8
+ConvertTo-Json -InputObject @($edges) -Depth 8 | Set-Content -LiteralPath $pending.edges -Encoding UTF8
+# Publish the watermark last, so an interrupted replacement cannot skip the previous time window.
+foreach ($key in @('tables','fields','choices','artifacts','symbols','edges','metadata')) { Move-Item -LiteralPath $pending[$key] -Destination $files[$key] -Force }
 
 [ordered]@{
   generated_at = $metadata.generated_at
@@ -298,6 +318,8 @@ $artifactsOut | ConvertTo-Json -Depth 20 | Set-Content -LiteralPath $files.artif
   instance = $connection.Instance
   scope = $Scope
   include_bodies = [bool]$IncludeBodies
+  completeness = $metadata.completeness
+  stale_reasons = $metadata.stale_reasons
   counts = [ordered]@{
     tables = $tables.Count
     fields = $fields.Count
